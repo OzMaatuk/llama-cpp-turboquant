@@ -150,6 +150,8 @@ endif ()
 
 llama_build(test-recurrent-state-rollback.cpp)
 
+llama_build_and_test(test-vocab-pre-types.cpp)
+
 llama_build_and_test(test-gdn-ingredient-replay.cpp LABEL "turbo")
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
