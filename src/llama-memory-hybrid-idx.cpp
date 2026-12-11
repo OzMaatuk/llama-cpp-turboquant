@@ -11,6 +11,58 @@
 #include <iterator>
 #include <stdexcept>
 
+namespace {
+
+// The indexer scores keys via GET_ROWS. The fork turbo cache types have no GET_ROWS kernel, so
+// passing them through to the idx cache aborts in warmup; the idx cache uses f16 instead.
+ggml_type idx_cache_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_TURBO2_0:
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO4_0:
+        case GGML_TYPE_TURBO5_0:
+        case GGML_TYPE_TURBO6_0:
+            return GGML_TYPE_F16;
+        default:
+            return type;
+    }
+}
+
+// Fail closed at construction time with a clear error if the resolved idx type lacks
+// GET_ROWS/SET_ROWS kernels on a device, instead of aborting later in warmup.
+void idx_type_check(ggml_backend_dev_t dev, ggml_type type) {
+    if (dev == nullptr) {
+        return;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 16*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+
+    ggml_tensor * src = ggml_new_tensor_2d(ctx, type, 16, 16);
+    ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_tensor * get = ggml_get_rows(ctx, src, ids);
+    ggml_tensor * set = ggml_set_rows(ctx, src, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 1), ids);
+
+    const bool get_ok = ggml_backend_dev_supports_op(dev, get);
+    const bool set_ok = ggml_backend_dev_supports_op(dev, set);
+
+    ggml_free(ctx);
+
+    if (!get_ok || !set_ok) {
+        throw std::runtime_error(format(
+            "indexer KV cache: cache type %s is not supported on device %s (no %s%s%s kernel for it); "
+            "use a different cache type",
+            ggml_type_name(type), ggml_backend_dev_name(dev),
+            get_ok ? "" : "GET_ROWS", (!get_ok && !set_ok) ? "/" : "", set_ok ? "" : "SET_ROWS"));
+    }
+}
+
+} // namespace
+
 //
 // llama_memory_hybrid_idx
 //
@@ -58,10 +110,33 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
+        // the idx cache must never carry a turbo type: GET_ROWS has no turbo kernel
+        const ggml_type idx_type_k = idx_cache_type(type_k);
+        const ggml_type idx_type_v = idx_cache_type(type_v);
+
+        // probe the idx layers' devices (they can differ per layer)
+        ggml_backend_dev_t dev_idx = nullptr;
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            if (filter_idx(il)) {
+                dev_idx = model.dev_layer(il);
+                break;
+            }
+        }
+        idx_type_check(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), idx_type_k);
+        idx_type_check(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), idx_type_v);
+        idx_type_check(dev_idx, idx_type_k);
+        idx_type_check(dev_idx, idx_type_v);
+
+        if (idx_type_k != type_k || idx_type_v != type_v) {
+            LLAMA_LOG_WARN("%s: indexer cache: %s/%s -> %s/%s (no turbo GET_ROWS kernel)\n",
+                    __func__, ggml_type_name(type_k), ggml_type_name(type_v),
+                    ggml_type_name(idx_type_k), ggml_type_name(idx_type_v));
+        }
+
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
-            model, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, hparams_idx, idx_type_k, idx_type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
